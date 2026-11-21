@@ -1,7 +1,7 @@
 # One search over several mailboxes
 
 **Priority:** medium — "check my mail" is 32 tool calls today, one account at a time, and the three reading tools silently default to `hotmail`
-**Gate:** decision:may `mail_list_recent` and `mail_search` take a list of accounts (or `"all"`) and return one merged, newest-first result, with the accounts that failed named beside it?
+**Gate:** blocked:PR #12 (mail-date-range) merges first
 
 **Goal:** An agent asks once for "the DEHú avisos in every mailbox" and gets one merged answer, instead of
 repeating each call per account and guessing which of nine mailboxes a receipt landed in.
@@ -85,10 +85,7 @@ As of 2026-11-21:
 
 ## Approval
 
-**Needs your yes** — may `mail_list_recent` and `mail_search` take a list of accounts (or `"all"`) and
-return one merged, newest-first result, with the accounts that failed named beside it? Recommended answer:
-yes, because the main caller already makes these calls by hand, and the result rows were built to be
-merged.
+Decided 2026-11-21 (Álvaro): yes — may `mail_list_recent` and `mail_search` take a list of accounts (or `"all"`) and return one merged, newest-first result, with the accounts that failed named beside it?
 
 ## Out of scope
 
