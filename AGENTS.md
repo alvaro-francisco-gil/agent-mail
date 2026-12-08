@@ -57,6 +57,19 @@ enforces the rest differs by account:
 - Read the "Two things that look right and are not" section of `README.md` before
   changing `imap.py`.
 
+## Approval
+
+A plan in `docs/plans/ready/` or `docs/plans/ongoing/` is approved for what it states. An
+agent builds it in a branch, opens a pull request with `Plan: <slug>` in its body, and
+**merges that pull request itself** once this repo's own checks pass: `uv run pytest`, plus
+`uv run pytest -m live` after any change to `imap.py`, `tls.py` or `graph.py` (there is no
+CI here). Merge with `gh pr merge <n> --merge --delete-branch`; no waiting for Álvaro
+(Álvaro, 2026-12-09).
+
+Still his, every time: ideas in `docs/plans/ideas/` (not pre-approved), anything that loosens
+the promise above or the surface tests, a new account or login, any spend, and anything
+sent to another person. Markdown-only changes go straight to `main`, as before.
+
 ## Sibling repos
 
 Álvaro's own repos, side by side under `~/githubs`. Read one when a task needs it; edit it
