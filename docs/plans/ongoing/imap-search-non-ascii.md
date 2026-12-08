@@ -2,8 +2,8 @@
 
 **Priority:** medium — known pain the README names itself: "Worth doing: half of Álvaro's mail is in Spanish"
 **Landed:** PR #11 open: non-ASCII search sent as a CHARSET UTF-8 literal, live-verified on Gmail and DonDominio 2026-11-20
-**Gate:** blocked:Álvaro reviews and merges PR #11
-**Next:** retire this plan once PR #11 merges
+**Gate:** blocked:PR #12 (mail-date-range) merges first — it unblocks two plans, and its body gives the one-line `_dated()` resolution for the conflict in `ImapMailbox.search`
+**Next:** rebase PR #11 on main with that resolution, run `uv run pytest` and `uv run pytest -m live`, merge it yourself (AGENTS.md `## Approval`, 2026-12-09), then retire this plan
 
 **Goal:** `mail_search("sesión", account=…)` works on the four IMAP accounts instead of
 being refused, so a Spanish word can be searched for as it is spelled.
