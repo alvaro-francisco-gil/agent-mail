@@ -434,6 +434,16 @@ def test_a_non_ascii_query_is_sent_as_a_utf8_literal():
     assert searches == [(("UID", "SEARCH", "CHARSET", "UTF-8", "TEXT"), "sesión".encode("utf-8"))]
 
 
+def test_a_dated_non_ascii_query_keeps_charset_first_and_the_literal_last():
+    """The two features meet in `search`: dates go after CHARSET UTF-8, and TEXT
+    stays last so the trailing literal still attaches to it."""
+    c = FakeIMAP()
+    mailbox(c).search("sesión", since=date(2025, 3, 1), before=date(2025, 4, 1))
+    searches = [(cmd, lit) for cmd, lit in c.literals if cmd[:2] == ("UID", "SEARCH")]
+    assert searches == [(("UID", "SEARCH", "CHARSET", "UTF-8", "SINCE", "01-Mar-2025",
+                          "BEFORE", "01-Apr-2025", "TEXT"), "sesión".encode("utf-8"))]
+
+
 def test_the_literal_is_set_again_for_every_folder():
     """imaplib clears `literal` after one command, so each folder's SEARCH needs
     it set afresh -- otherwise the second folder sends a SEARCH with no term."""
