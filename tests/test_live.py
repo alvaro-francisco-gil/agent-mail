@@ -270,6 +270,26 @@ def test_hotmail_lists_and_reads_back():
     assert mailbox.read(summaries[0].id).id == summaries[0].id
 
 
+# -- several accounts in one call ------------------------------------------------
+
+
+def test_two_imap_accounts_list_together():
+    """Through the tool itself, so the threads, the merge and the ledger lookup run
+    against real mailboxes. Counts and account names only; nothing is quoted."""
+    accounts = [a for a, (_, filename, _) in sorted(server.IMAP_ACCOUNTS.items())
+                if (server._cache_dir() / filename).exists()][:2]
+    if len(accounts) < 2:
+        pytest.skip("needs credentials for two IMAP accounts")
+    result = server.mail_list_recent(account=accounts, limit=LIMIT)
+    assert result["unavailable"] == {}, f"unavailable: {sorted(result['unavailable'])}"
+    rows = result["messages"]
+    assert 0 < len(rows) <= LIMIT
+    strays = sum(1 for r in rows if r["account"] not in accounts)
+    assert strays == 0, f"{strays} rows from an account not asked"
+    stamps = [server._newest_first(r) for r in rows]
+    assert stamps == sorted(stamps, reverse=True), "the merge is not newest first"
+
+
 # -- a window of dates ----------------------------------------------------------
 # A week a month back: old enough to sit below any newest-`limit` listing, so the
 # rows can only have come from the window.

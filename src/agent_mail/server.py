@@ -28,8 +28,9 @@ import json
 import os
 import re
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -350,28 +351,111 @@ def _window(since: str | None, before: str | None) -> dict:
     return {k: v for k, v in (("since", start), ("before", end)) if v is not None}
 
 
+ACROSS_ACCOUNTS = (
+    " `account` is one name, a list of names, or \"all\". One name returns a list of "
+    "messages, as it always has. A list or \"all\" asks every named mailbox at once "
+    "and returns {\"messages\": [...], \"unavailable\": {...}}: the rows merged newest "
+    "first and cut to `limit`, each with its `account`, and under `unavailable` each "
+    "account that could not be read, with why (a sign-in URL and code, a missing "
+    "credential). An account listed there was not checked; say so rather than "
+    "treating it as having no mail."
+)
+
+
+def _accounts(account: str | list[str]) -> list[str] | None:
+    """None for one account, so its call keeps today's result exactly.
+
+    Otherwise the names, in order and once each. Every name is checked here, before
+    any mailbox is built, so a typo costs no connection and no sign-in prompt.
+    """
+    if isinstance(account, str) and account != "all":
+        return None
+    names = list(ACCOUNTS) if account == "all" else list(dict.fromkeys(account))
+    if not names:
+        raise ValueError("account is an empty list; name at least one, or pass \"all\"")
+    unknown = [name for name in names if not isinstance(name, str) or name not in ACCOUNTS]
+    if unknown:
+        raise ValueError(
+            f"unknown account(s) {', '.join(map(repr, unknown))}; valid accounts are: "
+            + ", ".join(ACCOUNTS) + ', or "all"'
+        )
+    return names
+
+
+def _newest_first(row: dict) -> datetime:
+    """Both providers give UTC ISO strings (models.py), but parsed rather than
+    compared as text, so a fractional second or an offset cannot misorder them.
+    A row with no usable date sorts last."""
+    try:
+        value = datetime.fromisoformat(row.get("received") or "")
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def _across(names: list[str], fetch, limit: int, include_handled: bool) -> dict:
+    """Ask each mailbox at once, merge newest first, and name the ones that failed.
+
+    One worker per account: the call takes as long as its slowest mailbox rather
+    than the sum of them. Mailboxes are built here, on the calling thread, because
+    `_mailboxes` is a plain dict; each worker then uses only its own account's
+    mailbox, which opens its own connection per operation. A failure -- a sign-in
+    the hotmail token needs, a missing credential, a server that refused -- costs
+    that account only: it lands under `unavailable`, never silently dropped,
+    because a missed mailbox is the failure this exists to prevent.
+    """
+    unavailable: dict[str, str] = {}
+    boxes = {}
+    for name in names:
+        try:
+            boxes[name] = _mailbox(name)
+        except Exception as e:  # noqa: BLE001 - reported per account, never swallowed
+            unavailable[name] = str(e) or type(e).__name__
+    fetched = {}
+    if boxes:
+        with ThreadPoolExecutor(max_workers=len(boxes)) as pool:
+            futures = {name: pool.submit(fetch, box) for name, box in boxes.items()}
+        for name, future in futures.items():
+            try:
+                fetched[name] = future.result()
+            except Exception as e:  # noqa: BLE001 - as above
+                unavailable[name] = str(e) or type(e).__name__
+    rows = [row for name, messages in fetched.items() for row in _rows(name, messages)]
+    rows.sort(key=_newest_first, reverse=True)
+    rows = rows[:limit]
+    if not include_handled:
+        rows = [row for row in rows if row["handled"] is None]
+    return {"messages": rows, "unavailable": {name: unavailable[name] for name in names if name in unavailable}}
+
+
 @mcp.tool(
-    description="List the most recent messages in a mailbox, newest first." + DATE_RANGE
-    + INCLUDE_HANDLED + UNTRUSTED,
+    description="List the most recent messages in a mailbox, newest first." + ACROSS_ACCOUNTS
+    + DATE_RANGE + INCLUDE_HANDLED + UNTRUSTED,
     annotations=READ_ONLY,
 )
-def mail_list_recent(account: str = "hotmail", limit: int = 20, include_handled: bool = True,
-                     since: str | None = None, before: str | None = None) -> list[dict]:
+def mail_list_recent(account: str | list[str] = "hotmail", limit: int = 20, include_handled: bool = True,
+                     since: str | None = None, before: str | None = None) -> list[dict] | dict:
     window = _window(since, before)
+    names = _accounts(account)
+    if names is not None:
+        return _across(names, lambda box: box.list_recent(limit=limit, **window), limit, include_handled)
     return _rows(account, _mailbox(account).list_recent(limit=limit, **window), include_handled)
 
 
 @mcp.tool(
     description=(
         "Search a mailbox, newest first. The query matches senders, subjects and "
-        "body text." + DATE_RANGE + INCLUDE_HANDLED + UNTRUSTED
+        "body text." + ACROSS_ACCOUNTS + DATE_RANGE + INCLUDE_HANDLED + UNTRUSTED
     ),
     annotations=READ_ONLY,
 )
-def mail_search(query: str, account: str = "hotmail", limit: int = 20,
+def mail_search(query: str, account: str | list[str] = "hotmail", limit: int = 20,
                 include_handled: bool = True, since: str | None = None,
-                before: str | None = None) -> list[dict]:
+                before: str | None = None) -> list[dict] | dict:
     window = _window(since, before)
+    names = _accounts(account)
+    if names is not None:
+        return _across(names, lambda box: box.search(query, limit=limit, **window), limit, include_handled)
     return _rows(account, _mailbox(account).search(query, limit=limit, **window), include_handled)
 
 
