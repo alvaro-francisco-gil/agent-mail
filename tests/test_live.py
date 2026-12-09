@@ -40,7 +40,11 @@ pytestmark = pytest.mark.live
 
 LIMIT = 20
 
-# Listings took 2-7 s on 2026-10-15, Gmail the slower. The hang this guards
+# Listings took 2-7 s on 2026-10-15, Gmail the slower. On 2026-12-09 the
+# summaries went from one UID FETCH per message to one per folder: fetching the
+# newest 50 took 5.7-41 s one at a time and 0.2-2.0 s batched across the Gmail
+# accounts (10: 1.2-13 s against 0.1-1.5 s), with login and SELECT+SEARCH, 0.3-4 s
+# each, now most of a listing. The hang this guards
 # against took minutes, so the margin is for a slow network rather than for slow
 # code. Reads get no budget: one Gmail read-back measured 2 s, then 42 s, with
 # no change in code and no relation to message size.

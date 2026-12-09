@@ -350,6 +350,9 @@ sit kilobytes in and every summary came back blank. Ask for the named fields wit
 All Mail it means tens of thousands of fetches for a twenty-message listing. UIDs
 ascend with arrival, so take the last `limit` per folder: anything below that is
 older than `limit` messages in the same folder and cannot reach the merged top.
+Those `limit` UIDs then go in one `UID FETCH` per folder (chunks of 100), each
+summary matched back by the `UID` in its own response, since a server answers in
+its own order: one round trip per message was most of a listing's time.
 
 **And a third, which was a live security hole rather than a rough edge.** A search
 query and the folder half of a message id reached the server **unquoted, with CR
