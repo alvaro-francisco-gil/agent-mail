@@ -142,6 +142,30 @@ transports draw the day line slightly differently:
   so a message near midnight can show a date a day outside the window it matched.
   Within the window, the last `limit` UIDs per folder rule still holds.
 
+## Several accounts in one call
+
+`mail_list_recent` and `mail_search` take `account` as one name, a list of names, or
+`"all"`. One name returns the list of messages it always has. A list asks every named
+mailbox at once, one thread each, and returns
+
+```python
+{"messages": [...],          # merged newest first by `received`, cut to `limit`
+ "unavailable": {"hotmail": "Go to https://microsoft.com/devicelogin and enter ..."}}
+```
+
+- Each account is asked for `limit`; the merge keeps the newest `limit` of the lot,
+  and every row carries its `account`, which is what `mail_read`,
+  `mail_save_attachment`, `mail_mark_handled` and `mail_draft` take (one account each).
+- An account that cannot be read -- a sign-in the hotmail token needs, a missing
+  credential, a server that refused -- is named under `unavailable` with why, and the
+  rest still return. It is never dropped silently: a missed mailbox is what this is for.
+- An unknown name is refused before any mailbox is built. Repeated names are asked once.
+- `include_handled=false` filters after the merge, so fewer than `limit` can come back.
+- The call takes as long as its slowest mailbox. IMAP sets no socket timeout, so a
+  stuck account holds the merged answer exactly as it would hold a call of its own.
+- An explicit list keeps a caller's perimeter; `"all"` is every account above.
+  The default is still `"hotmail"`.
+
 ## Attachments
 
 `mail_read` lists a message's attachments: `id`, `name`, `content_type`, `size`,
