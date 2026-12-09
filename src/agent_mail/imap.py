@@ -187,6 +187,60 @@ def _literal(parts, marker: bytes) -> bytes | None:
     return None
 
 
+# A FETCH response's first line, as imaplib hands it back: "<seq> (" with the
+# "* " and "FETCH" stripped. Every later piece of the same message begins with a
+# space or ")", so this is what marks where the next message starts.
+_FETCH_HEAD = re.compile(rb"^\d+ \(")
+_FETCH_UID = re.compile(rb"(?:^|[ (])UID (\d+)")
+
+# UIDs per FETCH command, so a large `limit` keeps the command line short.
+FETCH_CHUNK = 100
+
+
+def _by_message(data) -> list[tuple[list[tuple[bytes, bytes]], bytes]]:
+    """Split a multi-message FETCH response into (literals, all non-literal text).
+
+    imaplib returns one flat list: a (head, payload) tuple per literal, and a bare
+    bytes item for whatever follows the last literal -- or for a whole message that
+    had none. A head shaped "<seq> (" opens a message; everything else continues
+    the one before it.
+    """
+    messages: list[tuple[list[tuple[bytes, bytes]], list[bytes]]] = []
+    for item in data or []:
+        if isinstance(item, tuple) and len(item) > 1 and isinstance(item[1], (bytes, bytearray)):
+            head = bytes(item[0]) if isinstance(item[0], (bytes, bytearray)) else b""
+            literal = (head, bytes(item[1]))
+        elif isinstance(item, (bytes, bytearray)):
+            head, literal = bytes(item), None
+        else:
+            continue
+        if _FETCH_HEAD.match(head) or not messages:
+            messages.append(([], []))
+        literals, text = messages[-1]
+        text.append(head)
+        if literal is not None:
+            literals.append(literal)
+    return [(literals, b" ".join(text)) for literals, text in messages]
+
+
+def _fetch_summaries(conn, uids: list[bytes]) -> dict[bytes, list[tuple[bytes, bytes]]]:
+    """SUMMARY_SPEC for every UID in `uids`, one UID FETCH per chunk, keyed by UID.
+
+    Each message's UID is read from its own response, never inferred from its
+    position: a server answers in its own order, and RFC 3501 lets `UID n` sit
+    before or after the literals. A UID the server did not answer for is absent.
+    """
+    found: dict[bytes, list[tuple[bytes, bytes]]] = {}
+    for start in range(0, len(uids), FETCH_CHUNK):
+        chunk = uids[start:start + FETCH_CHUNK]
+        typ, data = conn.uid("FETCH", b",".join(chunk).decode(), SUMMARY_SPEC)
+        for literals, text in _by_message(data):
+            uid = _FETCH_UID.search(text)
+            if uid:
+                found[uid.group(1)] = literals
+    return found
+
+
 def _raw_message(data) -> bytes | None:
     parts = _literals(data)
     return parts[0][1] if parts else None
@@ -315,9 +369,12 @@ class ImapMailbox:
         # messages in the same folder, so it cannot reach the merged top `limit`.
         # Fetching the lot first and truncating afterwards is correct and hangs
         # for minutes against Gmail's All Mail, which is how this was found.
-        for uid in uids[-max(limit, 1):][::-1]:
-            typ, data = conn.uid("FETCH", uid.decode(), SUMMARY_SPEC)
-            parts = _literals(data)
+        # And fetch them in one UID FETCH, not one round trip each: the count was
+        # the hang, the one-at-a-time shape was the rest of the wait.
+        newest = uids[-max(limit, 1):][::-1]
+        fetched = _fetch_summaries(conn, newest) if newest else {}
+        for uid in newest:
+            parts = fetched.get(uid, [])
             headers = _literal(parts, b"HEADER.FIELDS")
             if headers is None:
                 continue

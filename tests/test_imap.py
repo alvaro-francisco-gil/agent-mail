@@ -36,7 +36,7 @@ def rfc822(subject="Hello", sender="Brendan <b@example.com>",
 
 
 class FakeIMAP:
-    def __init__(self, folders=("INBOX",), messages=None, uidvalidity=1000):
+    def __init__(self, folders=("INBOX",), messages=None, uidvalidity=1000, uid_last=()):
         self.folders = list(folders)
         # {folder: {uid: raw_bytes}}
         self.messages = messages if messages is not None else {"INBOX": {12: rfc822()}}
@@ -47,6 +47,8 @@ class FakeIMAP:
         # imaplib's attribute: bytes sent as a literal after the next command.
         self.literal = None
         self.literals = []  # (UID command, literal sent with it)
+        self.fetched = []  # the UID set of each FETCH, as ints
+        self.uid_last = set(uid_last)
 
     def list(self):
         self.commands.append(("LIST",))
@@ -71,35 +73,54 @@ class FakeIMAP:
             uids = sorted(self.messages.get(self.selected, {}))
             return "OK", [" ".join(str(u) for u in uids).encode()]
         if command.upper() == "FETCH":
-            uid, spec = int(args[0]), args[1]
-            raw = self.messages.get(self.selected, {}).get(uid)
-            if raw is None:
-                return "OK", [None]
-            parts = []
-            if "HEADER.FIELDS" in spec:
-                # Return only the named fields, as a server does -- wherever they
-                # sit in the header block.
-                msg = email.message_from_bytes(raw)
-                wanted = ("From", "Subject", "Date", "Message-ID")
-                block = "".join(f"{k}: {msg[k]}\r\n" for k in wanted if msg.get(k))
-                head = f"1 (UID {uid} BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] {{{len(block)}}}"
-                parts.append((head.encode(), block.encode()))
-            msg = email.message_from_bytes(raw)
-            part1 = msg.get_payload(0) if msg.is_multipart() else msg
-            if "BODY.PEEK[1.MIME]" in spec:
-                mime = "".join(f"{k}: {v}\r\n" for k, v in part1.items())
-                parts.append((f" BODY[1.MIME] {{{len(mime)}}}".encode(), mime.encode()))
-            if "BODY.PEEK[1]<" in spec:
-                # As transferred, and truncated, exactly as a server sends it.
-                payload = part1.get_payload(decode=False)
-                raw_payload = payload.encode() if isinstance(payload, str) else b""
-                cap = int(spec.split("BODY.PEEK[1]<0.")[1].split(">")[0])
-                raw_payload = raw_payload[:cap]
-                parts.append((f" BODY[1]<0> {{{len(raw_payload)}}}".encode(), raw_payload))
-            if not parts:
-                parts.append((f"1 (UID {uid} BODY[] {{{len(raw)}}}".encode(), raw))
-            return "OK", [*parts, b")"]
+            spec = args[1]
+            uids = [int(u) for u in str(args[0]).split(",")]
+            self.fetched.append(uids)
+            folder = self.messages.get(self.selected, {})
+            # A server answers in its own order -- ascending here, while the code
+            # asks newest first -- and for UIDs it has, silently skipping the rest.
+            data = []
+            for seq, uid in enumerate(sorted(u for u in uids if u in folder), start=1):
+                data.extend(self._fetch_one(seq, uid, folder[uid], spec))
+            return "OK", data or [None]
         raise AssertionError(f"unexpected UID command {command}")
+
+    def _fetch_one(self, seq, uid, raw, spec):
+        """One message's share of imaplib's flat list: a (head, payload) tuple per
+        literal, then the bytes after the last one. `UID n` leads the first head,
+        or -- for the UIDs in `uid_last`, as RFC 3501 allows -- trails the literals."""
+        uid_first = "" if uid in self.uid_last else f"UID {uid} "
+        uid_after = f" UID {uid}" if uid in self.uid_last else ""
+        parts = []
+        if "HEADER.FIELDS" in spec:
+            # Return only the named fields, as a server does -- wherever they
+            # sit in the header block.
+            msg = email.message_from_bytes(raw)
+            wanted = ("From", "Subject", "Date", "Message-ID")
+            block = "".join(f"{k}: {msg[k]}\r\n" for k in wanted if msg.get(k))
+            parts.append((f"BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] {{{len(block)}}}",
+                          block.encode()))
+        msg = email.message_from_bytes(raw)
+        part1 = msg.get_payload(0) if msg.is_multipart() else msg
+        if "BODY.PEEK[1.MIME]" in spec:
+            mime = "".join(f"{k}: {v}\r\n" for k, v in part1.items())
+            parts.append((f"BODY[1.MIME] {{{len(mime)}}}", mime.encode()))
+        if "BODY.PEEK[1]<" in spec:
+            # As transferred, and truncated, exactly as a server sends it.
+            payload = part1.get_payload(decode=False)
+            raw_payload = payload.encode() if isinstance(payload, str) else b""
+            cap = int(spec.split("BODY.PEEK[1]<0.")[1].split(">")[0])
+            raw_payload = raw_payload[:cap]
+            parts.append((f"BODY[1]<0> {{{len(raw_payload)}}}", raw_payload))
+        if not parts:
+            parts.append((f"BODY[] {{{len(raw)}}}", raw))
+        out = []
+        for i, (head, payload) in enumerate(parts):
+            head = f"{seq} ({uid_first}{head}" if i == 0 else f" {head}"
+            out.append((head.encode(), payload))
+        out.append(f"{uid_after})".encode())
+        return out
+
 
     def logout(self):
         self.logged_out = True
@@ -207,7 +228,84 @@ def test_only_the_newest_uids_are_fetched_rather_than_the_whole_folder():
     newest `limit`."""
     c = FakeIMAP(messages={"INBOX": {u: rfc822() for u in range(1, 51)}})
     mailbox(c).list_recent(limit=3)
-    assert len([i for i in c.issued if "FETCH" in i]) == 3
+    assert c.fetched == [[50, 49, 48]]
+
+
+# --- one FETCH per folder -----------------------------------------------------
+
+def _dated_inbox(n, **kw):
+    """n messages, UID u received on day u, subject "m<u>"."""
+    return FakeIMAP(messages={"INBOX": {
+        u: rfc822(subject=f"m{u}", date=f"Wed, {u} Jul 2026 10:00:00 +0000") for u in range(1, n + 1)
+    }}, **kw)
+
+
+def test_a_listing_makes_one_fetch_per_folder_not_one_per_message():
+    c = FakeIMAP(
+        folders=("INBOX", "Sent"),
+        messages={"INBOX": {u: rfc822() for u in range(1, 6)},
+                  "Sent": {u: rfc822() for u in range(10, 14)}},
+    )
+    assert len(mailbox(c, account="cultuvilla").list_recent(limit=20)) == 9
+    assert c.fetched == [[5, 4, 3, 2, 1], [13, 12, 11, 10]]
+
+
+def test_summaries_are_matched_by_their_uid_not_by_where_the_server_put_them():
+    """The fake answers ascending, the code asks newest first, and two messages
+    carry their UID after the literals rather than before."""
+    c = _dated_inbox(5, uid_last={2, 4})
+    got = mailbox(c).list_recent(limit=5)
+    assert [m.subject for m in got] == ["m5", "m4", "m3", "m2", "m1"]
+    assert [m.id.rsplit(":", 1)[1] for m in got] == ["5", "4", "3", "2", "1"]
+
+
+def test_a_uid_the_server_does_not_answer_for_is_skipped():
+    c = _dated_inbox(4)
+    real = c.uid
+
+    def forgetful(command, *args):
+        typ, data = real(command, *args)
+        if command.upper() == "FETCH":
+            # Drop UID 3's share: its first head through its closing ")".
+            start = next(i for i, d in enumerate(data) if isinstance(d, tuple) and b"UID 3 " in d[0])
+            end = next(i for i in range(start, len(data)) if isinstance(data[i], bytes))
+            data = data[:start] + data[end + 1:]
+        return typ, data
+
+    c.uid = forgetful
+    assert [m.subject for m in mailbox(c).list_recent(limit=4)] == ["m4", "m2", "m1"]
+
+
+def test_a_message_answered_without_literals_does_not_swallow_its_neighbours():
+    """A server may answer NIL for every part, which imaplib hands back as one
+    bare line; the message after it must still be found as its own."""
+    c = _dated_inbox(3)
+    real = c.uid
+
+    def nil_for_two(command, *args):
+        typ, data = real(command, *args)
+        if command.upper() == "FETCH":
+            start = next(i for i, d in enumerate(data) if isinstance(d, tuple) and b"UID 2 " in d[0])
+            end = next(i for i in range(start, len(data)) if isinstance(data[i], bytes))
+            nil = b"2 (UID 2 BODY[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)] NIL BODY[1.MIME] NIL)"
+            data = data[:start] + [nil] + data[end + 1:]
+        return typ, data
+
+    c.uid = nil_for_two
+    assert [m.subject for m in mailbox(c).list_recent(limit=3)] == ["m3", "m1"]
+
+
+def test_a_large_limit_is_fetched_in_chunks_of_at_most_a_hundred():
+    c = FakeIMAP(messages={"INBOX": {u: rfc822() for u in range(1, 251)}})
+    assert len(mailbox(c).list_recent(limit=250)) == 250
+    assert [len(s) for s in c.fetched] == [100, 100, 50]
+    assert sorted(u for s in c.fetched for u in s) == list(range(1, 251))
+
+
+def test_an_empty_folder_sends_no_fetch():
+    c = FakeIMAP(messages={"INBOX": {}})
+    assert mailbox(c).list_recent() == []
+    assert c.fetched == []
 
 
 def test_the_newest_are_the_ones_kept_when_a_folder_is_capped():
