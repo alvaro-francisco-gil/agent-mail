@@ -1,7 +1,7 @@
 # IMAP summaries in one FETCH per folder
 
 **Priority:** medium — every IMAP listing and search makes one network round trip per message fetched, per folder, and dated windows are about to make many listings the normal way to dig back
-**Gate:** blocked:PR #11 and PR #12 merge first
+**Gate:** blocked:PR #11 (imap-search-non-ascii) merges first
 
 **Goal:** A listing of `limit` messages costs one `UID FETCH` per folder instead of `limit` of them, so the time stops growing with `limit` (times the folder count, where there is no superset folder)
 and a sweep through months of mail, window by window, stays usable.

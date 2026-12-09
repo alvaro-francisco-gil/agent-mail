@@ -1,7 +1,7 @@
 # One search over several mailboxes
 
 **Priority:** medium — "check my mail" is 32 tool calls today, one account at a time, and the three reading tools silently default to `hotmail`
-**Gate:** blocked:PR #12 (mail-date-range) merges first
+**Gate:** none
 
 **Goal:** An agent asks once for "the DEHú avisos in every mailbox" and gets one merged answer, instead of
 repeating each call per account and guessing which of nine mailboxes a receipt landed in.
