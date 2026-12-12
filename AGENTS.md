@@ -75,6 +75,7 @@ sent to another person. Markdown-only changes go straight to `main`, as before.
 Álvaro's own repos, side by side under `~/githubs`. Read one when a task needs it; edit it
 only under its own `AGENTS.md`.
 
+- `../agent-telegram` — his Telegram account, the same promise over MCP: read, plus a chat's draft, never send.
 - `../professional` — who he is, his work and clients, money and tax, his dated obligations.
 - `../personal-data` — what apps recorded about him, answered through a read-only MCP server.
 - `../varo-vita` — the Varo Vita brand and its catalogue of what was published.
