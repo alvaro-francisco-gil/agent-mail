@@ -79,6 +79,7 @@ only under its own `AGENTS.md`.
 - `../professional` — who he is, his work and clients, money and tax, his dated obligations.
 - `../personal-data` — what apps recorded about him, answered through a read-only MCP server.
 - `../varo-vita` — the Varo Vita brand and its catalogue of what was published.
+- `../vita` — public: the varovita.md website, gathered from these records behind a publish gate.
 - `../writing` — the workshop for his texts, whichever outlet they go to.
 - `../belongings` — the physical things he owns.
 - `../homelab` — his machines and services, hardware specs, and this workstation's setup.
