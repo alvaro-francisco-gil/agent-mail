@@ -71,9 +71,10 @@ IMAP_PORT = 993
 # certificate that no CA can chain, so without it the only options were an
 # unverified connection or no connection -- see tls.py.
 #
-# Six Gmail accounts, one host: `gmail` is Álvaro's own, `powervaro-gmail` the
-# personal address he signs up to phone apps with (where their receipts land), and
-# the other four belong to the projects and to La Anduela. `cultuvilla` alone is the DonDominio mailbox.
+# Seven Gmail accounts, one host: `gmail` is Álvaro's own, `powervaro-gmail` the
+# personal address he signs up to phone apps with (where their receipts land),
+# `spotify-gmail` the one his Spotify account mails (its data exports), and the
+# other four belong to the projects and to La Anduela. `cultuvilla` alone is the DonDominio mailbox.
 IMAP_ACCOUNTS = {
     "gmail": ("imap.gmail.com", "gmail.json", None),
     "cultuvilla-gmail": ("imap.gmail.com", "cultuvilla-gmail.json", None),
@@ -81,6 +82,7 @@ IMAP_ACCOUNTS = {
     "ghostaff-gmail": ("imap.gmail.com", "ghostaff-gmail.json", None),
     "anduela-gmail": ("imap.gmail.com", "anduela-gmail.json", None),
     "powervaro-gmail": ("imap.gmail.com", "powervaro-gmail.json", None),
+    "spotify-gmail": ("imap.gmail.com", "spotify-gmail.json", None),
     "cultuvilla": ("imap.cultuvilla.es", "cultuvilla.json", DONDOMINIO_MAIL_SHA256),
 }
 
