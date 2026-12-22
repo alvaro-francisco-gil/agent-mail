@@ -36,8 +36,11 @@ def rfc822(subject="Hello", sender="Brendan <b@example.com>",
 
 
 class FakeIMAP:
-    def __init__(self, folders=("INBOX",), messages=None, uidvalidity=1000, uid_last=()):
+    def __init__(
+        self, folders=("INBOX",), messages=None, uidvalidity=1000, uid_last=(), flags=None
+    ):
         self.folders = list(folders)
+        self.flags = flags or {}  # {folder: extra LIST flag, e.g. "\\All"}
         # {folder: {uid: raw_bytes}}
         self.messages = messages if messages is not None else {"INBOX": {12: rfc822()}}
         self.uidvalidity = uidvalidity
@@ -52,7 +55,10 @@ class FakeIMAP:
 
     def list(self):
         self.commands.append(("LIST",))
-        return "OK", [f'(\\HasNoChildren) "/" "{f}"'.encode() for f in self.folders]
+        return "OK", [
+            f'(\\HasNoChildren{(" " + self.flags[f]) if f in self.flags else ""}) "/" "{f}"'.encode()
+            for f in self.folders
+        ]
 
     def select(self, folder, readonly=False):
         self.commands.append(("SELECT", folder, readonly))
@@ -191,6 +197,18 @@ def test_the_connection_is_closed_after_use():
 
 
 # --- folder scope -----------------------------------------------------------
+
+def test_a_spanish_gmail_all_mail_is_found_by_its_flag():
+    todos = "[Gmail]/Todos"
+    c = FakeIMAP(
+        folders=("INBOX", "[Gmail]/Importantes", todos),
+        messages={todos: {1: rfc822()}},
+        flags={todos: "\\All"},
+    )
+    mailbox(c).list_recent()
+    selected = [cmd[1].strip('"') for cmd in c.commands if cmd[0] == "SELECT"]
+    assert selected == [todos]
+
 
 def test_gmails_all_mail_is_used_alone_because_it_is_a_superset():
     c = FakeIMAP(folders=("INBOX", "Sent", ALL_MAIL), messages={ALL_MAIL: {1: rfc822()}})
