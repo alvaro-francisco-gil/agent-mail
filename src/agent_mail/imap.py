@@ -130,9 +130,10 @@ def _dated(criteria: tuple[str, ...], since: date | None, before: date | None) -
     return (*criteria[:head], *keys, *criteria[head:])
 
 
-def _folder_names(conn) -> list[str]:
+def _folders(conn) -> list[tuple[str, bytes]]:
+    """Every selectable folder, with its LIST flags."""
     typ, lines = conn.list()
-    names = []
+    folders = []
     for line in lines or []:
         if line is None:
             continue
@@ -142,8 +143,12 @@ def _folder_names(conn) -> list[str]:
             continue
         if b"\\Noselect" in match.group("flags"):
             continue
-        names.append(match.group("name").decode().strip().strip('"'))
-    return names
+        folders.append((match.group("name").decode().strip().strip('"'), match.group("flags")))
+    return folders
+
+
+def _folder_names(conn) -> list[str]:
+    return [name for name, _ in _folders(conn)]
 
 
 def _scope(conn) -> list[str]:
@@ -153,7 +158,14 @@ def _scope(conn) -> list[str]:
     folders -- so a message filed out of the inbox stays visible. Matching that
     is the point; an INBOX-only scope would quietly make mail invisible.
     """
-    names = _folder_names(conn)
+    folders = _folders(conn)
+    names = [name for name, _ in folders]
+    # RFC 6154 \\All marks the superset whatever the account's language calls it
+    # (a Spanish Gmail lists "[Gmail]/Todos", and walking every folder returned each
+    # message two or three times).
+    for name, flags in folders:
+        if b"\\All" in flags.split():
+            return [name]
     for superset in SUPERSET_FOLDERS:
         if superset in names:
             return [superset]
