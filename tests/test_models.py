@@ -1,3 +1,7 @@
+import email
+
+import pytest
+
 from agent_mail.models import Message, MessageSummary
 
 GRAPH_MESSAGE = {
@@ -93,3 +97,45 @@ def test_summaries_carry_the_message_id_header():
     msg = email.message_from_bytes(b"Message-ID: <abc@example.com>\r\nSubject: x\r\n\r\n")
     assert MessageSummary.from_imap(msg, "gmail", "i").internet_id == "<abc@example.com>"
     assert MessageSummary.from_graph({"internetMessageId": "<g@x>"}, "hotmail").internet_id == "<g@x>"
+
+
+# --- malformed headers cost only their own field ------------------------------
+
+def _summary(raw: bytes) -> MessageSummary:
+    return MessageSummary.from_imap(email.message_from_bytes(raw + b"\r\n\r\n"), "gmail", "i")
+
+
+def test_an_undecodable_base64_word_is_passed_through():
+    assert _summary(b"Subject: =?utf-8?b?abcde?=").subject == "=?utf-8?b?abcde?="
+
+
+def test_an_undecodable_sender_name_keeps_the_address():
+    summary = _summary(b"From: =?utf-8?b?abcde?= <a@x.com>")
+    assert (summary.sender_name, summary.sender_address) == ("=?utf-8?b?abcde?=", "a@x.com")
+
+
+@pytest.mark.parametrize("date, received", [
+    (b"Fri, 31 Dec 9999 23:59:59 -0500", ""),  # past datetime's last year once in UTC
+    (b"Wed, 29 Jul 2026 20:21:40 +0200 (\xe9)", "2026-07-29T18:21:40Z"),
+    (b"not a date \xe9", ""),
+])
+def test_an_odd_date_never_raises(date, received):
+    assert _summary(b"Date: " + date).received == received
+
+
+@pytest.mark.parametrize("sender, expected", [
+    # The comma is inside the encoded word, so it separates nothing.
+    (b"=?utf-8?q?P=C3=A9rez=2C_Ana?= <ana@x.com>", ("P\u00e9rez, Ana", "ana@x.com")),
+    # An encoded name cannot pass itself off as the address.
+    (b"=?utf-8?q?boss=40good=2Ecom=2C?= <evil@x.com>", ("boss@good.com,", "evil@x.com")),
+    # Some mailers encode the whole field, address and all.
+    (b"=?utf-8?q?Jos=C3=A9_=3Cj=40x.com=3E?=", ("Jos\u00e9", "j@x.com")),
+    (b"=?utf-8?q?Jos=C3=A9_=3Cj@x.com=3E?=", ("Jos\u00e9", "j@x.com")),
+])
+def test_a_sender_is_split_before_it_is_decoded(sender, expected):
+    summary = _summary(b"From: " + sender)
+    assert (summary.sender_name, summary.sender_address) == expected
+
+
+def test_a_raw_8bit_sender_keeps_its_address():
+    assert _summary("From: Jos\u00e9 <j@x.c>".encode()).sender_address == "j@x.c"

@@ -14,6 +14,7 @@ that returns a blank subject.
 
 from __future__ import annotations
 
+import email.errors
 import email.header
 import email.utils
 import html
@@ -30,21 +31,29 @@ def _header_text(value) -> str:
     Non-ASCII headers travel encoded, and Graph hands them over already decoded.
     Without this, a Spanish subject reaches a caller as
     `=?utf-8?b?c2VzacOzbg==?=`, which is what the real mailbox returned before
-    this existed. A charset Python cannot resolve returns the raw text rather than
-    raising, on the same principle as the rest of this module.
+    this existed. A charset Python cannot resolve, or base64 it cannot read, returns
+    the raw text rather than raising, on the same principle as the rest of this module.
     """
     if not value:
         return ""
     try:
         return str(email.header.make_header(email.header.decode_header(str(value))))
-    except (UnicodeDecodeError, LookupError, ValueError):
+    except (email.errors.HeaderParseError, LookupError, ValueError):
         return str(value)
 
 
 def _imap_sender(msg: EmailMessage) -> tuple[str, str]:
-    """RFC 5322 puts name and address in one field; Graph hands them over split."""
-    name, address = email.utils.parseaddr(_header_text(msg.get("From")))
-    return name, address
+    """RFC 5322 puts name and address in one field; Graph hands them over split.
+
+    Split first and decoded after, as RFC 2047 says: a comma or an @ inside an
+    encoded name is part of the name. Some mailers encode the whole field, so when
+    that finds no real address the field is decoded first instead.
+    """
+    raw = str(msg.get("From") or "")
+    name, address = email.utils.parseaddr(raw)
+    if "@" not in address or (address.startswith("=?") and address.endswith("?=")):
+        return email.utils.parseaddr(_header_text(raw))
+    return _header_text(name).strip(), address
 
 
 def _imap_received(msg: EmailMessage) -> str:
@@ -54,14 +63,13 @@ def _imap_received(msg: EmailMessage) -> str:
     if not raw:
         return ""
     try:
-        parsed = email.utils.parsedate_to_datetime(raw)
-    except (TypeError, ValueError):
+        # str() because a field with raw 8-bit bytes arrives as a Header object.
+        parsed = email.utils.parsedate_to_datetime(str(raw))
+        if parsed.tzinfo is None:
+            return parsed.isoformat() + "Z"
+        return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (TypeError, ValueError, OverflowError):
         return ""
-    if parsed is None:
-        return ""
-    if parsed.tzinfo is None:
-        return parsed.isoformat() + "Z"
-    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 _TAG = re.compile(r"<[^>]+>")
