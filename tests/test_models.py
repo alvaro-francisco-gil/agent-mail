@@ -139,3 +139,61 @@ def test_a_sender_is_split_before_it_is_decoded(sender, expected):
 
 def test_a_raw_8bit_sender_keeps_its_address():
     assert _summary("From: Jos\u00e9 <j@x.c>".encode()).sender_address == "j@x.c"
+
+
+# --- which part is the body ----------------------------------------------------
+
+def _mixed(*parts: str) -> Message:
+    raw = 'Content-Type: multipart/mixed; boundary="B"\n\n' + "".join(f"--B\n{p}\n" for p in parts) + "--B--\n"
+    return Message.from_imap(email.message_from_bytes(raw.encode("latin-1")), "gmail", "i")
+
+
+HTML = "Content-Type: text/html\n\n<p>outer</p>"
+FORWARD = "Content-Type: message/rfc822\n\nFrom: other@x.com\nContent-Type: text/plain\n\ninner"
+
+
+def test_an_attached_messages_text_is_not_read_as_this_messages_own():
+    message = _mixed(HTML, FORWARD)
+    assert message.body_text == "outer"
+    assert [a.content_type for a in message.attachments] == ["message/rfc822"]
+
+
+def test_a_nameless_attached_text_is_not_the_body():
+    attached = "Content-Type: text/plain\nContent-Disposition: attachment\n\nnotes"
+    assert _mixed(attached, HTML).body_text == "outer"
+    # With nothing else to show, it still is.
+    assert _mixed(attached).body_text == "notes"
+
+
+def test_a_blank_plain_part_does_not_hide_the_html():
+    assert _mixed("Content-Type: text/plain\n\n  \n", HTML).body_text == "outer"
+
+
+def test_plain_text_is_still_preferred_wherever_it_sits():
+    assert _mixed(HTML, "Content-Type: text/plain\n\nplain").body_text == "plain"
+
+
+def test_a_message_that_only_carries_another_shows_its_text():
+    assert _mixed(FORWARD).body_text == "inner"
+    root = email.message_from_string(FORWARD)
+    assert Message.from_imap(root, "gmail", "i").body_text == "inner"
+
+
+def test_a_blank_body_beside_an_attached_message_stays_blank():
+    message = _mixed("Content-Type: text/html\n\n<div></div>", FORWARD)
+    assert message.body_text == ""
+    assert len(message.attachments) == 1
+
+
+@pytest.mark.parametrize("charset", ["x-unknown", "iso-8859-8-i", "idna", "undefined", "a\0b"])
+def test_a_charset_python_cannot_use_still_reads_as_text(charset):
+    raw = f'Content-Type: text/plain; charset="{charset}"\n\nhello'
+    assert Message.from_imap(email.message_from_string(raw), "gmail", "i").body_text == "hello"
+
+
+@pytest.mark.parametrize("charset", ["idna", "undefined", "a\0b"])
+@pytest.mark.parametrize("header", ["Content-Disposition: attachment; filename", "Content-Type: text/plain; name"])
+def test_a_filename_python_cannot_decode_still_marks_an_attachment(header, charset):
+    message = _mixed(f"{header}*={charset}''notes.txt\n\nx", HTML)
+    assert message.body_text == "outer"
+    assert [a.name for a in message.attachments] == ["notes.txt"]

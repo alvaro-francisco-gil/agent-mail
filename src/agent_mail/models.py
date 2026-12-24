@@ -87,19 +87,44 @@ def _decode(part: EmailMessage) -> str:
     payload = part.get_payload(decode=True)
     if payload is None:
         return ""
-    return payload.decode(part.get_content_charset() or "utf-8", "replace")
+    try:
+        return payload.decode(part.get_content_charset() or "utf-8", "replace")
+    except (LookupError, ValueError):
+        # A charset Python does not know, or one it refuses: idna, undefined, a NUL.
+        return payload.decode("utf-8", "replace")
+
+
+def _filename(part: EmailMessage) -> str:
+    """The declared file name, or "". One in a charset Python refuses comes back as
+    declared: the part is still a file, and must not read as body text."""
+    try:
+        return part.get_filename() or ""
+    except (LookupError, ValueError):
+        name = part.get_param("filename", None, "content-disposition") or part.get_param("name", "")
+        # RFC 2231 values arrive as (charset, language, text).
+        return name[2] if isinstance(name, tuple) else name
+
+
+def _text_parts(msg: EmailMessage) -> list[EmailMessage]:
+    """The text parts that can be this message's body: its own, not an attached
+    message's, or the reader would credit one sender with another's words. Only a
+    message with no text of its own, such as a bare forward, shows what it carries."""
+    own = [part for part in _imap_parts(msg)
+           if part.get_content_type() in ("text/plain", "text/html") and not _is_imap_attachment(part)]
+    return own or [part for part in msg.walk()
+                   if part.get_content_type() in ("text/plain", "text/html") and not _filename(part)]
 
 
 def imap_body_text(msg: EmailMessage) -> str:
     """The plain-text body, preferring a text/plain part and falling back to
-    reduced HTML. Attachments are skipped; HTML never reaches a caller."""
+    reduced HTML. A blank part is passed over. Attachments are skipped; HTML never
+    reaches a caller."""
     if msg.is_multipart():
-        for part in msg.walk():
-            if part.get_content_type() == "text/plain" and not part.get_filename():
-                return _decode(part).strip()
-        for part in msg.walk():
-            if part.get_content_type() == "text/html" and not part.get_filename():
-                return _strip_html(_decode(part))
+        parts = _text_parts(msg)
+        for content_type, to_text in (("text/plain", str.strip), ("text/html", _strip_html)):
+            for part in parts:
+                if part.get_content_type() == content_type and (text := to_text(_decode(part))):
+                    return text
         return ""
     body = _decode(msg)
     return _strip_html(body) if msg.get_content_type() == "text/html" else body.strip()
@@ -153,7 +178,7 @@ def _is_imap_attachment(part: EmailMessage) -> bool:
     """A named part, one marked as an attachment, or a nameless part of a type that
     is never body text. The types are listed because a bounce's
     message/delivery-status is not a file."""
-    return bool(part.get_filename() or part.get_content_disposition() == "attachment") or (
+    return bool(_filename(part) or part.get_content_disposition() == "attachment") or (
         part.get_content_type() == "message/rfc822"
         or part.get_content_maintype() in ("application", "image", "audio", "video")
     )
@@ -179,7 +204,7 @@ def imap_attachments(msg: EmailMessage) -> list[tuple[Attachment, bytes]]:
         found.append((
             Attachment(
                 id=number,
-                name=_header_text(part.get_filename())
+                name=_header_text(_filename(part))
                 or f"attachment-{number}{mimetypes.guess_extension(content_type) or ''}",
                 content_type=content_type,
                 size=len(content),
