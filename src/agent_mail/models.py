@@ -42,18 +42,39 @@ def _header_text(value) -> str:
         return str(value)
 
 
+_ENCODED_WORD = re.compile(r"=\?[^?]*\?[bq]\?.*?\?=", re.I)
+_PLACEHOLDER = re.compile("\0(\\d+)\0")
+
+
+def _address_word(word: str) -> str:
+    """Decode an encoded word found inside an address, unless what it holds could
+    change where the address begins or ends."""
+    text = _header_text(word)
+    return text if re.fullmatch(r"[\w.+-]*", text) else word
+
+
 def _imap_sender(msg: EmailMessage) -> tuple[str, str]:
     """RFC 5322 puts name and address in one field; Graph hands them over split.
 
-    Split first and decoded after, as RFC 2047 says: a comma or an @ inside an
-    encoded name is part of the name. Some mailers encode the whole field, so when
-    that finds no real address the field is decoded first instead.
+    Split first and decode after, as RFC 2047 says: a comma or an @ inside an
+    encoded name is part of the name. Each encoded word is swapped for a placeholder
+    while splitting, because mailers leave commas, colons and parentheses unescaped in
+    them. Some encode the whole field, so when no address shows, it is decoded first.
     """
-    raw = str(msg.get("From") or "")
-    name, address = email.utils.parseaddr(raw)
-    if "@" not in address or (address.startswith("=?") and address.endswith("?=")):
+    raw = str(msg.get("From") or "").replace("\0", "")
+    words: list[str] = []
+
+    def hide(match: re.Match) -> str:
+        words.append(match.group())
+        return f"\0{len(words) - 1}\0"
+
+    name, address = email.utils.parseaddr(_ENCODED_WORD.sub(hide, raw))
+    if "@" not in address:
         return email.utils.parseaddr(_header_text(raw))
-    return _header_text(name).strip(), address
+    name = _header_text(_PLACEHOLDER.sub(lambda m: words[int(m[1])], name)).strip()
+    if len(name) > 1 and name[0] == name[-1] == '"':  # quoted before it was encoded
+        name = name[1:-1].strip()
+    return name, _PLACEHOLDER.sub(lambda m: _address_word(words[int(m[1])]), address)
 
 
 def _imap_received(msg: EmailMessage) -> str:
@@ -145,29 +166,48 @@ def _filename(part: EmailMessage) -> str:
         return name[2] if isinstance(name, tuple) else name
 
 
-def _text_parts(msg: EmailMessage) -> list[EmailMessage]:
-    """The text parts that can be this message's body: its own, not an attached
-    message's, or the reader would credit one sender with another's words. Only a
-    message with no text of its own, such as a bare forward, shows what it carries."""
-    own = [part for part in _imap_parts(msg)
-           if part.get_content_type() in ("text/plain", "text/html") and not _is_imap_attachment(part)]
-    return own or [part for part in msg.walk()
-                   if part.get_content_type() in ("text/plain", "text/html") and not _filename(part)]
+def _text_parts(msg: EmailMessage, carried: bool = False) -> list[EmailMessage]:
+    """The text parts that can be the body, best first: plain text, then HTML. The
+    HTML version of a plain part comes right after it, ahead of other plain parts, so
+    a list footer does not stand in for a mail whose plain version is blank.
+
+    `carried` also looks inside attached messages.
+    """
+    def collect(node: EmailMessage) -> tuple[list, list]:
+        kind = node.get_content_type()
+        if node.is_multipart() and (carried or kind != "message/rfc822"):
+            plain, markup = [], []
+            for child in node.get_payload():
+                child_plain, child_markup = collect(child)
+                plain += child_plain
+                markup += child_markup
+            if kind == "multipart/alternative" and plain:
+                return plain + markup, []
+            return plain, markup
+        if _filename(node) if carried else _is_imap_attachment(node):
+            return [], []
+        return [node] if kind == "text/plain" else [], [node] if kind == "text/html" else []
+
+    plain, markup = collect(msg)
+    return plain + markup
+
+
+def _part_text(part: EmailMessage) -> str:
+    text = _decode(part)
+    return _strip_html(text) if part.get_content_type() == "text/html" else text.strip()
 
 
 def imap_body_text(msg: EmailMessage) -> str:
     """The plain-text body, preferring a text/plain part and falling back to
     reduced HTML. A blank part is passed over. Attachments are skipped; HTML never
     reaches a caller."""
-    if msg.is_multipart():
-        parts = _text_parts(msg)
-        for content_type, to_text in (("text/plain", str.strip), ("text/html", _strip_html)):
-            for part in parts:
-                if part.get_content_type() == content_type and (text := to_text(_decode(part))):
-                    return text
-        return ""
-    body = _decode(msg)
-    return _strip_html(body) if msg.get_content_type() == "text/html" else body.strip()
+    if not msg.is_multipart():
+        return _part_text(msg)
+    # An attached message's text is not this one's, or the reader would credit one
+    # sender with another's words. Only a message with no text part of its own, such
+    # as a bare forward, shows what it carries.
+    parts = _text_parts(msg) or _text_parts(msg, carried=True)
+    return next((text for part in parts if (text := _part_text(part))), "")
 
 
 @dataclass(frozen=True)

@@ -135,6 +135,20 @@ def test_an_odd_date_never_raises(date, received):
     # Some mailers encode the whole field, address and all.
     (b"=?utf-8?q?Jos=C3=A9_=3Cj=40x.com=3E?=", ("Jos\u00e9", "j@x.com")),
     (b"=?utf-8?q?Jos=C3=A9_=3Cj@x.com=3E?=", ("Jos\u00e9", "j@x.com")),
+    (b"Jose =?utf-8?q?=3Cj=40x.com=3E?=", ("Jose", "j@x.com")),
+    # Address punctuation left unescaped inside an encoded name.
+    (b"=?UTF-8?Q?Ana_P=C3=A9rez_(via_Docs)?= <d@g.com>", ("Ana P\u00e9rez (via Docs)", "d@g.com")),
+    (b"=?UTF-8?Q?Jos=C3=A9_(M?= =?UTF-8?Q?adrid)?= <a@b.com>", ("Jos\u00e9 (Madrid)", "a@b.com")),
+    (b"=?UTF-8?Q?Canal:_X=C3=A9?= <a@x.com>", ("Canal: X\u00e9", "a@x.com")),
+    (b"=?UTF-8?Q?P=C3=A9rez,_Ana?= <a@x.com>", ("P\u00e9rez, Ana", "a@x.com")),
+    (b"a@x.com (=?UTF-8?Q?Jos=C3=A9?=)", ("Jos\u00e9", "a@x.com")),
+    # Quoted first and encoded after.
+    (b"=?utf-8?q?=22P=C3=A9rez=2C_Ana=22?= <a@x.com>", ("P\u00e9rez, Ana", "a@x.com")),
+    # Encoded inside the address: read when plain, left alone when it could move the @.
+    (b"=?UTF-8?Q?Jos=C3=A9?= <=?utf-8?q?j?=@x.com>", ("Jos\u00e9", "j@x.com")),
+    (b"<=?utf-8?q?boss=40good=2Ecom=3E?=@evil.com>", ("", "=?utf-8?q?boss=40good=2Ecom=3E?=@evil.com")),
+    # Raw text that looks like the placeholder used while splitting.
+    (b"\x007\x00 <a@x.com>", ("7", "a@x.com")),
 ])
 def test_a_sender_is_split_before_it_is_decoded(sender, expected):
     summary = _summary(b"From: " + sender)
@@ -171,6 +185,14 @@ def test_a_nameless_attached_text_is_not_the_body():
 
 def test_a_blank_plain_part_does_not_hide_the_html():
     assert _mixed("Content-Type: text/plain\n\n  \n", HTML).body_text == "outer"
+
+
+def test_a_list_footer_does_not_stand_in_for_a_blank_plain_version():
+    alternative = ('Content-Type: multipart/alternative; boundary="A"\n\n'
+                   "--A\nContent-Type: text/plain\n\n \n--A\nContent-Type: text/html\n\n<p>Real</p>\n--A--")
+    footer = "Content-Type: text/plain\n\nlist footer"
+    assert _mixed(alternative, footer).body_text == "Real"
+    assert _mixed(footer, alternative).body_text == "list footer"
 
 
 def test_plain_text_is_still_preferred_wherever_it_sits():
