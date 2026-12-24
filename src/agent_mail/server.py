@@ -41,7 +41,7 @@ from .attachments import (MAX_ATTACHMENT_BYTES, RETENTION_DAYS, GraphAttachments
 from .drafts import Draft, GraphDrafter, ImapDrafter
 from .graph import GraphMailbox
 from .imap import ImapMailbox
-from .ledger import OUTCOMES, Ledger
+from .ledger import OUTCOMES, Ledger, Snapshot
 from .oauth import DeviceCodeAuth
 from .tls import DONDOMINIO_MAIL_SHA256, assert_fingerprint, context_for
 
@@ -291,18 +291,20 @@ def _ledger() -> Ledger:
     return Ledger(_cache_dir() / "handled.jsonl")
 
 
-def _rows(account: str, messages, include_handled: bool = True) -> list[dict]:
+def _rows(account: str, messages, include_handled: bool = True,
+          handled: Snapshot | None = None) -> list[dict]:
     """Summaries as dicts, each with its ledger entry under `handled`.
 
     Leaving handled mail out happens after the fetch, so a call can return fewer
-    than `limit`; raise `limit` to look further back.
+    than `limit`; raise `limit` to look further back. `handled` is the ledger as
+    read for this tool call, when the caller has already read it.
     """
-    ledger = _ledger()
+    handled = handled or _ledger().snapshot()
     rows = []
     for m in messages:
         _internet_ids[(account, m.id)] = m.internet_id
         row = asdict(m)
-        row["handled"] = ledger.lookup(account, m.id, m.internet_id)
+        row["handled"] = handled.lookup(account, m.id, m.internet_id)
         if include_handled or row["handled"] is None:
             rows.append(row)
     return rows
@@ -422,7 +424,8 @@ def _across(names: list[str], fetch, limit: int, include_handled: bool) -> dict:
                 fetched[name] = future.result()
             except Exception as e:  # noqa: BLE001 - as above
                 unavailable[name] = str(e) or type(e).__name__
-    rows = [row for name, messages in fetched.items() for row in _rows(name, messages)]
+    handled = _ledger().snapshot()
+    rows = [row for name, messages in fetched.items() for row in _rows(name, messages, handled=handled)]
     rows.sort(key=_newest_first, reverse=True)
     rows = rows[:limit]
     if not include_handled:

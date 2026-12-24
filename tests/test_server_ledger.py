@@ -1,8 +1,11 @@
 """The server side of the handled-mail ledger; the file itself is in test_ledger.py."""
 
+from pathlib import Path
+
 import pytest
 
 from agent_mail import server
+from agent_mail.ledger import Ledger
 from agent_mail.models import Message, MessageSummary
 
 
@@ -87,3 +90,23 @@ def test_marking_is_the_one_tool_that_is_not_read_only():
     assert server.LEDGER_WRITE.read_only_hint is False
     assert server.LEDGER_WRITE.destructive_hint is False
     assert server.LEDGER_WRITE.open_world_hint is False
+
+
+def test_a_mark_made_between_two_listings_shows_in_the_second(fake_gmail, tmp_path):
+    """Other sessions append to the same file, so nothing is kept between calls."""
+    assert all(r["handled"] is None for r in server.mail_list_recent("gmail"))
+    Ledger(tmp_path / "handled.jsonl").mark("gmail", "INBOX:1:2", "", "acted")
+    rows = {r["id"]: r for r in server.mail_list_recent("gmail")}
+    assert rows["INBOX:1:2"]["handled"]["outcome"] == "acted"
+
+
+def test_a_listing_across_accounts_reads_the_ledger_once(fake_gmail, monkeypatch, tmp_path):
+    monkeypatch.setitem(server._mailboxes, "cultuvilla", FakeMailbox([summary(n) for n in (5, 4)]))
+    Ledger(tmp_path / "handled.jsonl").mark("cultuvilla", "INBOX:1:4", "", "filed")
+    reads = []
+    read_bytes = Path.read_bytes
+    monkeypatch.setattr(Path, "read_bytes", lambda path: reads.append(path.name) or read_bytes(path))
+    result = server.mail_list_recent(["gmail", "cultuvilla"])
+    assert len(result["messages"]) == 5
+    assert [r["id"] for r in result["messages"] if r["handled"]] == ["INBOX:1:4"]
+    assert reads == ["handled.jsonl"]

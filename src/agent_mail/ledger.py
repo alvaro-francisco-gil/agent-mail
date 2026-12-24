@@ -22,8 +22,29 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Iterable
 
 OUTCOMES = ("filed", "ignored", "acted")
+
+
+class Snapshot:
+    """The latest entry for each message, indexed by both of its ids."""
+
+    def __init__(self, entries: Iterable[dict]) -> None:
+        # (key, account, id) -> (position in the file, entry)
+        self._latest: dict[tuple[str, str, str], tuple[int, dict]] = {}
+        for position, entry in enumerate(entries):
+            account = entry.get("account")
+            for key in ("id", "internet_id"):
+                value = entry.get(key)
+                if value and isinstance(value, str) and isinstance(account, str):
+                    self._latest[key, account, value] = (position, entry)
+
+    def lookup(self, account: str, message_id: str, internet_id: str) -> dict | None:
+        found = [match for match in (self._latest.get(("id", account, message_id)),
+                                     self._latest.get(("internet_id", account, internet_id))) if match]
+        # The two ids can lead to different entries; the later line wins.
+        return max(found, key=lambda match: match[0])[1] if found else None
 
 
 class Ledger:
@@ -45,32 +66,39 @@ class Ledger:
         }
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.path.parent, 0o700)
-        # Created 0600 in one step, as the token cache is.
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a") as handle:
-            handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        line = json.dumps(entry, ensure_ascii=False).encode("utf-8") + b"\n"
+        # Created 0600 in one step, as the token cache is. Readable too, to see how
+        # the last line ended.
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "ab") as handle:
+            size = os.fstat(fd).st_size
+            if size and os.pread(fd, 1, size - 1) != b"\n":
+                # A write cut short: start a new line, or this entry is lost with it.
+                line = b"\n" + line
+            handle.write(line)
         return entry
 
     def lookup(self, account: str, message_id: str, internet_id: str) -> dict | None:
-        found = None
-        for entry in self._entries():
-            if entry.get("account") != account:
-                continue
-            if (message_id and entry.get("id") == message_id) or (
-                internet_id and entry.get("internet_id") == internet_id
-            ):
-                found = entry
-        return found
+        return self.snapshot().lookup(account, message_id, internet_id)
+
+    def snapshot(self) -> Snapshot:
+        """The ledger as it is now, read once. For one tool call and no longer: other
+        sessions append to the same file."""
+        return Snapshot(self._entries())
 
     def _entries(self):
         try:
-            lines = self.path.read_text(encoding="utf-8").splitlines()
+            # Split on the newline alone: str.splitlines would also cut a note at
+            # U+2028 and its like. Bytes, so one bad character costs one line.
+            lines = self.path.read_bytes().split(b"\n")
         except OSError:
             return
         for line in lines:
             try:
-                yield json.loads(line)
+                entry = json.loads(line)
             except ValueError:
                 # A write cut short by a crash leaves half a line. Losing that one
                 # entry is better than losing the ledger.
                 continue
+            if isinstance(entry, dict):
+                yield entry
