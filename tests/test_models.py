@@ -1,8 +1,12 @@
 import email
+import html
+import random
+import re
+import time
 
 import pytest
 
-from agent_mail.models import Message, MessageSummary
+from agent_mail.models import Message, MessageSummary, _strip_html
 
 GRAPH_MESSAGE = {
     "id": "AAMkAGUAAAwTW09AAA=",
@@ -197,3 +201,35 @@ def test_a_filename_python_cannot_decode_still_marks_an_attachment(header, chars
     message = _mixed(f"{header}*={charset}''notes.txt\n\nx", HTML)
     assert message.body_text == "outer"
     assert [a.name for a in message.attachments] == ["notes.txt"]
+
+
+# --- reducing HTML --------------------------------------------------------------
+
+def test_html_reduction_matches_the_plain_regexes_it_replaced():
+    """The two regexes below are the readable definition; they are quadratic on
+    unclosed input, which is the only reason the code is longer."""
+    drop = re.compile(r"<(script|style)\b.*?</\1>", re.I | re.S)
+    tag = re.compile(r"<[^>]+>")
+    pieces = ["<", ">", "/", "</", "script", "ScRiPt", "style", "STYLE", "scripts", "<script>", "</script>",
+              "<style ", "</Style>", '"', "'", "\n", " ", "a", "b", "&lt;", "&amp;"]
+    rng = random.Random(7)
+    for _ in range(5000):
+        markup = "".join(rng.choices(pieces, k=rng.randint(0, 25)))
+        expected = re.sub(r"\s+", " ", html.unescape(tag.sub(" ", drop.sub(" ", markup)))).strip()
+        assert _strip_html(markup) == expected, markup
+
+
+def test_unclosed_markup_is_reduced_in_linear_time():
+    """Each was quadratic, and held every other tool call up while it ran."""
+    start = time.perf_counter()
+    for piece in ("<style ", "<", "<script", "<script></style>"):
+        _strip_html(piece * 200_000)
+    assert time.perf_counter() - start < 5
+
+
+def test_a_non_ascii_lookalike_tag_name_is_not_fatal():
+    assert _strip_html("<\u017fcript>a</script>b<\u017ftyle>c<scr\u0131pt>d").endswith("d")
+
+
+def test_an_absurd_numeric_entity_does_not_raise():
+    assert "hello" in _strip_html(f"<p>hello &#{'9' * 5000};</p>")

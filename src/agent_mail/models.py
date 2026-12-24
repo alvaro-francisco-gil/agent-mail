@@ -73,14 +73,54 @@ def _imap_received(msg: EmailMessage) -> str:
 
 
 _TAG = re.compile(r"<[^>]+>")
-_DROP = re.compile(r"<(script|style)\b.*?</\1>", re.I | re.S)
+_BLOCK_OPENER = re.compile(r"<(?:(script)|(style))\b", re.I)
+# Keyed by the opener's group rather than its text: under re.I a long s (U+017F)
+# matches "s", so the matched text is not always one of the two names.
+_BLOCK_CLOSER = {1: re.compile(r"</script>", re.I), 2: re.compile(r"</style>", re.I)}
+
+
+def _drop_blocks(markup: str) -> str:
+    """Remove script and style elements, bodies included.
+
+    What `<(script|style)\\b.*?</\\1>` does, except that it scans to the end from
+    every unclosed opener: a 56 KB mail of "<style " took seconds, with every other
+    call waiting. Here a name with no closer ahead is not searched for again. The
+    output differs only for a tag name spelled with a non-ASCII lookalike, which is
+    not an HTML tag.
+    """
+    kept, kept_to, at = [], 0, 0
+    unclosed: set[int] = set()
+    while len(unclosed) < len(_BLOCK_CLOSER) and (opener := _BLOCK_OPENER.search(markup, at)):
+        at = opener.end()
+        if opener.lastindex in unclosed:
+            continue
+        closer = _BLOCK_CLOSER[opener.lastindex].search(markup, at)
+        if closer is None:
+            unclosed.add(opener.lastindex)
+            continue
+        kept.append(markup[kept_to:opener.start()])
+        kept_to = at = closer.end()
+    kept.append(markup[kept_to:])
+    return " ".join(kept)
+
+
+def _drop_tags(text: str) -> str:
+    # No tag ends after the last ">", and trying from each "<" there is quadratic.
+    head, last, tail = text.rpartition(">")
+    return _TAG.sub(" ", head + last) + tail
+
+
+def _unescape(text: str) -> str:
+    try:
+        return html.unescape(text)
+    except ValueError:  # a numeric entity longer than int() accepts
+        return text
 
 
 def _strip_html(markup: str) -> str:
     """Enough to make HTML readable. Script and style bodies go first, or their
     contents survive tag removal and read as content."""
-    text = _DROP.sub(" ", markup)
-    return re.sub(r"\s+", " ", html.unescape(_TAG.sub(" ", text))).strip()
+    return re.sub(r"\s+", " ", _unescape(_drop_tags(_drop_blocks(markup)))).strip()
 
 
 def _decode(part: EmailMessage) -> str:
