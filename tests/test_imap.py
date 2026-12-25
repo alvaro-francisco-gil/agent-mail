@@ -596,3 +596,9 @@ def test_a_non_ascii_query_carrying_crlf_is_still_refused_before_connecting():
     with pytest.raises(ValueError, match="control character"):
         ImapMailbox(connect, account="gmail").search("sesión\r\nA1 EXPUNGE")
     assert opened == []
+
+
+def test_a_message_with_a_broken_subject_does_not_cost_the_listing():
+    broken = b"From: a@x.com\r\nSubject: =?utf-8?b?abcde?=\r\n\r\nbody"
+    c = FakeIMAP(messages={"INBOX": {1: broken, 2: rfc822(subject="good")}})
+    assert {m.subject for m in mailbox(c).list_recent()} == {"good", "=?utf-8?b?abcde?="}

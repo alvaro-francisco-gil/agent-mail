@@ -14,6 +14,7 @@ that returns a blank subject.
 
 from __future__ import annotations
 
+import email.errors
 import email.header
 import email.utils
 import html
@@ -30,21 +31,50 @@ def _header_text(value) -> str:
     Non-ASCII headers travel encoded, and Graph hands them over already decoded.
     Without this, a Spanish subject reaches a caller as
     `=?utf-8?b?c2VzacOzbg==?=`, which is what the real mailbox returned before
-    this existed. A charset Python cannot resolve returns the raw text rather than
-    raising, on the same principle as the rest of this module.
+    this existed. A charset Python cannot resolve, or base64 it cannot read, returns
+    the raw text rather than raising, on the same principle as the rest of this module.
     """
     if not value:
         return ""
     try:
         return str(email.header.make_header(email.header.decode_header(str(value))))
-    except (UnicodeDecodeError, LookupError, ValueError):
+    except (email.errors.HeaderParseError, LookupError, ValueError):
         return str(value)
 
 
+_ENCODED_WORD = re.compile(r"=\?[^?]*\?[bq]\?.*?\?=", re.I)
+_PLACEHOLDER = re.compile("\0(\\d+)\0")
+
+
+def _address_word(word: str) -> str:
+    """Decode an encoded word found inside an address, unless what it holds could
+    change where the address begins or ends."""
+    text = _header_text(word)
+    return text if re.fullmatch(r"[\w.+-]*", text) else word
+
+
 def _imap_sender(msg: EmailMessage) -> tuple[str, str]:
-    """RFC 5322 puts name and address in one field; Graph hands them over split."""
-    name, address = email.utils.parseaddr(_header_text(msg.get("From")))
-    return name, address
+    """RFC 5322 puts name and address in one field; Graph hands them over split.
+
+    Split first and decode after, as RFC 2047 says: a comma or an @ inside an
+    encoded name is part of the name. Each encoded word is swapped for a placeholder
+    while splitting, because mailers leave commas, colons and parentheses unescaped in
+    them. Some encode the whole field, so when no address shows, it is decoded first.
+    """
+    raw = str(msg.get("From") or "").replace("\0", "")
+    words: list[str] = []
+
+    def hide(match: re.Match) -> str:
+        words.append(match.group())
+        return f"\0{len(words) - 1}\0"
+
+    name, address = email.utils.parseaddr(_ENCODED_WORD.sub(hide, raw))
+    if "@" not in address:
+        return email.utils.parseaddr(_header_text(raw))
+    name = _header_text(_PLACEHOLDER.sub(lambda m: words[int(m[1])], name)).strip()
+    if len(name) > 1 and name[0] == name[-1] == '"':  # quoted before it was encoded
+        name = name[1:-1].strip()
+    return name, _PLACEHOLDER.sub(lambda m: _address_word(words[int(m[1])]), address)
 
 
 def _imap_received(msg: EmailMessage) -> str:
@@ -54,47 +84,130 @@ def _imap_received(msg: EmailMessage) -> str:
     if not raw:
         return ""
     try:
-        parsed = email.utils.parsedate_to_datetime(raw)
-    except (TypeError, ValueError):
+        # str() because a field with raw 8-bit bytes arrives as a Header object.
+        parsed = email.utils.parsedate_to_datetime(str(raw))
+        if parsed.tzinfo is None:
+            return parsed.isoformat() + "Z"
+        return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (TypeError, ValueError, OverflowError):
         return ""
-    if parsed is None:
-        return ""
-    if parsed.tzinfo is None:
-        return parsed.isoformat() + "Z"
-    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 _TAG = re.compile(r"<[^>]+>")
-_DROP = re.compile(r"<(script|style)\b.*?</\1>", re.I | re.S)
+_BLOCK_OPENER = re.compile(r"<(?:(script)|(style))\b", re.I)
+# Keyed by the opener's group rather than its text: under re.I a long s (U+017F)
+# matches "s", so the matched text is not always one of the two names.
+_BLOCK_CLOSER = {1: re.compile(r"</script>", re.I), 2: re.compile(r"</style>", re.I)}
+
+
+def _drop_blocks(markup: str) -> str:
+    """Remove script and style elements, bodies included.
+
+    What `<(script|style)\\b.*?</\\1>` does, except that it scans to the end from
+    every unclosed opener: a 56 KB mail of "<style " took seconds, with every other
+    call waiting. Here a name with no closer ahead is not searched for again. The
+    output differs only for a tag name spelled with a non-ASCII lookalike, which is
+    not an HTML tag.
+    """
+    kept, kept_to, at = [], 0, 0
+    unclosed: set[int] = set()
+    while len(unclosed) < len(_BLOCK_CLOSER) and (opener := _BLOCK_OPENER.search(markup, at)):
+        at = opener.end()
+        if opener.lastindex in unclosed:
+            continue
+        closer = _BLOCK_CLOSER[opener.lastindex].search(markup, at)
+        if closer is None:
+            unclosed.add(opener.lastindex)
+            continue
+        kept.append(markup[kept_to:opener.start()])
+        kept_to = at = closer.end()
+    kept.append(markup[kept_to:])
+    return " ".join(kept)
+
+
+def _drop_tags(text: str) -> str:
+    # No tag ends after the last ">", and trying from each "<" there is quadratic.
+    head, last, tail = text.rpartition(">")
+    return _TAG.sub(" ", head + last) + tail
+
+
+def _unescape(text: str) -> str:
+    try:
+        return html.unescape(text)
+    except ValueError:  # a numeric entity longer than int() accepts
+        return text
 
 
 def _strip_html(markup: str) -> str:
     """Enough to make HTML readable. Script and style bodies go first, or their
     contents survive tag removal and read as content."""
-    text = _DROP.sub(" ", markup)
-    return re.sub(r"\s+", " ", html.unescape(_TAG.sub(" ", text))).strip()
+    return re.sub(r"\s+", " ", _unescape(_drop_tags(_drop_blocks(markup)))).strip()
 
 
 def _decode(part: EmailMessage) -> str:
     payload = part.get_payload(decode=True)
     if payload is None:
         return ""
-    return payload.decode(part.get_content_charset() or "utf-8", "replace")
+    try:
+        return payload.decode(part.get_content_charset() or "utf-8", "replace")
+    except (LookupError, ValueError):
+        # A charset Python does not know, or one it refuses: idna, undefined, a NUL.
+        return payload.decode("utf-8", "replace")
+
+
+def _filename(part: EmailMessage) -> str:
+    """The declared file name, or "". One in a charset Python refuses comes back as
+    declared: the part is still a file, and must not read as body text."""
+    try:
+        return part.get_filename() or ""
+    except (LookupError, ValueError):
+        name = part.get_param("filename", None, "content-disposition") or part.get_param("name", "")
+        # RFC 2231 values arrive as (charset, language, text).
+        return name[2] if isinstance(name, tuple) else name
+
+
+def _text_parts(msg: EmailMessage, carried: bool = False) -> list[EmailMessage]:
+    """The text parts that can be the body, best first: plain text, then HTML. The
+    HTML version of a plain part comes right after it, ahead of other plain parts, so
+    a list footer does not stand in for a mail whose plain version is blank.
+
+    `carried` also looks inside attached messages.
+    """
+    def collect(node: EmailMessage) -> tuple[list, list]:
+        kind = node.get_content_type()
+        if node.is_multipart() and (carried or kind != "message/rfc822"):
+            plain, markup = [], []
+            for child in node.get_payload():
+                child_plain, child_markup = collect(child)
+                plain += child_plain
+                markup += child_markup
+            if kind == "multipart/alternative" and plain:
+                return plain + markup, []
+            return plain, markup
+        if _filename(node) if carried else _is_imap_attachment(node):
+            return [], []
+        return [node] if kind == "text/plain" else [], [node] if kind == "text/html" else []
+
+    plain, markup = collect(msg)
+    return plain + markup
+
+
+def _part_text(part: EmailMessage) -> str:
+    text = _decode(part)
+    return _strip_html(text) if part.get_content_type() == "text/html" else text.strip()
 
 
 def imap_body_text(msg: EmailMessage) -> str:
     """The plain-text body, preferring a text/plain part and falling back to
-    reduced HTML. Attachments are skipped; HTML never reaches a caller."""
-    if msg.is_multipart():
-        for part in msg.walk():
-            if part.get_content_type() == "text/plain" and not part.get_filename():
-                return _decode(part).strip()
-        for part in msg.walk():
-            if part.get_content_type() == "text/html" and not part.get_filename():
-                return _strip_html(_decode(part))
-        return ""
-    body = _decode(msg)
-    return _strip_html(body) if msg.get_content_type() == "text/html" else body.strip()
+    reduced HTML. A blank part is passed over. Attachments are skipped; HTML never
+    reaches a caller."""
+    if not msg.is_multipart():
+        return _part_text(msg)
+    # An attached message's text is not this one's, or the reader would credit one
+    # sender with another's words. Only a message with no text part of its own, such
+    # as a bare forward, shows what it carries.
+    parts = _text_parts(msg) or _text_parts(msg, carried=True)
+    return next((text for part in parts if (text := _part_text(part))), "")
 
 
 @dataclass(frozen=True)
@@ -145,7 +258,7 @@ def _is_imap_attachment(part: EmailMessage) -> bool:
     """A named part, one marked as an attachment, or a nameless part of a type that
     is never body text. The types are listed because a bounce's
     message/delivery-status is not a file."""
-    return bool(part.get_filename() or part.get_content_disposition() == "attachment") or (
+    return bool(_filename(part) or part.get_content_disposition() == "attachment") or (
         part.get_content_type() == "message/rfc822"
         or part.get_content_maintype() in ("application", "image", "audio", "video")
     )
@@ -171,7 +284,7 @@ def imap_attachments(msg: EmailMessage) -> list[tuple[Attachment, bytes]]:
         found.append((
             Attachment(
                 id=number,
-                name=_header_text(part.get_filename())
+                name=_header_text(_filename(part))
                 or f"attachment-{number}{mimetypes.guess_extension(content_type) or ''}",
                 content_type=content_type,
                 size=len(content),

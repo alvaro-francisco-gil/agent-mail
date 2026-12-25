@@ -16,7 +16,6 @@ from __future__ import annotations
 import base64
 import json
 import mimetypes
-import re
 import urllib.request
 from dataclasses import dataclass, field
 from email.message import EmailMessage
@@ -24,7 +23,7 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Callable
 
-from .imap import _LIST_LINE, _quote
+from .imap import ImapMailbox, _folders, _quote
 
 GRAPH_MESSAGES = "https://graph.microsoft.com/v1.0/me/messages"
 
@@ -117,16 +116,11 @@ class GraphDrafter:
 
 def _drafts_folder(conn) -> str:
     """The folder the server flags \\Drafts; Gmail's name follows the UI language."""
-    typ, lines = conn.list()
-    names = []
-    for line in lines or []:
-        match = _LIST_LINE.match(line.strip()) if isinstance(line, bytes) else None
-        if not match:
-            continue
-        name = match.group("name").decode().strip().strip('"')
-        if re.search(rb"\\Drafts\b", match.group("flags")):
+    folders = _folders(conn)
+    for name, flags in folders:
+        if b"\\Drafts" in flags.split():
             return name
-        names.append(name)
+    names = [name for name, _ in folders]
     for fallback in FALLBACK_DRAFT_FOLDERS:
         if fallback in names:
             return fallback
@@ -148,4 +142,6 @@ class ImapDrafter:
                 raise RuntimeError(f"the server refused the draft: {data!r}")
             return folder
         finally:
-            conn.logout()
+            # A failed logout is swallowed: the draft is already saved, and an error
+            # here would invite a retry and a second copy.
+            ImapMailbox._close(conn)

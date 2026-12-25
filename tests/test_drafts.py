@@ -89,6 +89,30 @@ def test_imap_refusal_surfaces():
     assert conn.logged_out
 
 
+class DroppedConn(FakeConn):
+    """The server hangs up once the APPEND is answered."""
+
+    def logout(self):
+        raise OSError("connection reset")
+
+
+def test_a_connection_lost_after_the_draft_was_saved_is_not_a_failure():
+    """Reporting one invites a retry, and a second copy of the draft."""
+    conn = DroppedConn()
+    assert ImapDrafter(lambda: conn, "me@x.com").create(Draft(["a@x.com"], "s", "b")) == "[Gmail]/Borradores"
+    assert len(conn.appended) == 1
+
+
+def test_a_connection_lost_after_a_refusal_still_says_it_was_refused():
+    with pytest.raises(RuntimeError, match="refused"):
+        ImapDrafter(lambda: DroppedConn(append_status="NO"), "me@x.com").create(Draft(["a@x.com"], "s", "b"))
+
+
+def test_a_drafts_folder_that_cannot_be_opened_is_passed_over():
+    conn = FakeConn([b'(\\Noselect \\Drafts) "/" "[Gmail]"', b'(\\HasNoChildren) "/" "Drafts"'])
+    assert ImapDrafter(lambda: conn, "me@x.com").create(Draft(["a@x.com"], "s", "b")) == "Drafts"
+
+
 def test_graph_posts_a_draft_with_its_attachment(tmp_path):
     pdf = tmp_path / "invoice.pdf"
     pdf.write_bytes(b"%PDF-1")

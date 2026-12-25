@@ -68,3 +68,63 @@ def test_entries_carry_no_message_content(tmp_path):
     Ledger(path).mark("gmail", "INBOX:1:2", "<a@b>", "filed", where="x.md", note="n")
     assert set(json.loads(path.read_text())) == {
         "account", "id", "internet_id", "outcome", "where", "note", "handled"}
+
+
+def test_a_note_with_a_unicode_line_separator_is_found_again(tmp_path):
+    ledger = Ledger(tmp_path / "handled.jsonl")
+    for n, separator in enumerate("\u2028\u2029\u0085"):
+        ledger.mark("gmail", f"INBOX:1:{n}", "", "filed", note=f"one{separator}two")
+        assert ledger.lookup("gmail", f"INBOX:1:{n}", "")["note"] == f"one{separator}two"
+
+
+def test_a_mark_after_a_torn_line_survives_with_the_one_before(tmp_path):
+    path = tmp_path / "handled.jsonl"
+    ledger = Ledger(path)
+    ledger.mark("gmail", "INBOX:1:1", "", "filed")
+    with open(path, "ab") as handle:
+        handle.write(b'{"account": "gm')
+    ledger.mark("gmail", "INBOX:1:2", "", "acted")
+    assert ledger.lookup("gmail", "INBOX:1:1", "")["outcome"] == "filed"
+    assert ledger.lookup("gmail", "INBOX:1:2", "")["outcome"] == "acted"
+
+
+def test_marks_on_a_whole_file_leave_no_blank_lines(tmp_path):
+    path = tmp_path / "handled.jsonl"
+    for n in range(3):
+        Ledger(path).mark("gmail", f"INBOX:1:{n}", "", "filed")
+    assert path.read_bytes().count(b"\n") == 3
+    assert all(path.read_bytes().splitlines())
+
+
+def test_a_tail_cut_inside_a_character_costs_only_itself(tmp_path):
+    path = tmp_path / "handled.jsonl"
+    Ledger(path).mark("gmail", "INBOX:1:1", "", "filed")
+    with open(path, "ab") as handle:
+        handle.write('{"note": "ñ'.encode()[:-1])
+    assert Ledger(path).lookup("gmail", "INBOX:1:1", "")["outcome"] == "filed"
+
+
+@pytest.mark.parametrize("line", ["3", "null", '"x"', "[1]", "{}",
+                                  '{"account": "gmail", "id": ["INBOX:1:1"], "internet_id": {}}'])
+def test_a_line_that_is_not_an_entry_is_skipped(tmp_path, line):
+    path = tmp_path / "handled.jsonl"
+    Ledger(path).mark("gmail", "INBOX:1:1", "<a@b>", "filed")
+    with open(path, "a") as handle:
+        handle.write(line + "\n")
+    assert Ledger(path).lookup("gmail", "INBOX:1:1", "<a@b>")["outcome"] == "filed"
+
+
+@pytest.mark.parametrize("first, last", [(("moved", "<a@b>"), ("INBOX:1:1", "")),
+                                         (("INBOX:1:1", ""), ("moved", "<a@b>"))])
+def test_the_latest_wins_whichever_key_it_matched_on(tmp_path, first, last):
+    """An id and a Message-ID can lead to two different entries."""
+    ledger = Ledger(tmp_path / "handled.jsonl")
+    ledger.mark("gmail", *first, "ignored")
+    ledger.mark("gmail", *last, "acted")
+    assert ledger.lookup("gmail", "INBOX:1:1", "<a@b>")["outcome"] == "acted"
+
+
+def test_an_empty_id_matches_nothing(tmp_path):
+    ledger = Ledger(tmp_path / "handled.jsonl")
+    ledger.mark("gmail", "", "", "filed")
+    assert ledger.lookup("gmail", "", "") is None
